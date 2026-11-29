@@ -1,0 +1,168 @@
+=====================================================================
+ MLOPS TP - DEMO COMMANDS (PowerShell, Windows)
+ Project: D:\aminee\Master-DATA-SCIENCE\sem1\cloud\tp3\ressources_tp_mlops
+=====================================================================
+ Rule: every terminal must show (venv) at the start of the prompt.
+ If not, run the activation command from PART 0.
+=====================================================================
+
+
+---------------------------------------------------------------------
+ PART 0 - ONE-TIME SETUP (skip if already done)
+---------------------------------------------------------------------
+cd D:\aminee\Master-DATA-SCIENCE\sem1\cloud\tp3\ressources_tp_mlops
+py -3.11 -m venv venv
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy RemoteSigned
+.\venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+pip install -r requirements.txt
+python -c "import yaml, mlflow, fastapi, evidently; print('Environnement OK')"
+
+
+---------------------------------------------------------------------
+ PART 1 - TRAIN + MLFLOW TRACKING
+---------------------------------------------------------------------
+# Terminal A
+python -m src.train
+
+# Terminal B (keep open)
+mlflow ui --port 5000
+# Browser: http://127.0.0.1:5000
+#   -> Experiment "Credit_Scoring_MLOps_TP": check ROC-AUC, F1-Score
+#   -> Models tab: CreditRiskModel, Version 1 (then Version 2, 3...)
+
+
+---------------------------------------------------------------------
+ PART 2 - AUTOMATIC TESTS
+---------------------------------------------------------------------
+pytest -v tests/
+# Expected: 3 passed
+
+
+---------------------------------------------------------------------
+ PART 3 - LIVE DEMO: DATA CHANGES -> PREDICTION CHANGES
+---------------------------------------------------------------------
+# Use 3 terminals, each with (venv) active, each in the project folder.
+
+# ---- Terminal 1: API ----
+uvicorn src.app:app --host 0.0.0.0 --port 8001
+# If port 8001 is busy, use 8002 and replace 8001 everywhere below.
+# Swagger: http://127.0.0.1:8001/docs
+
+# ---- Terminal 2: watcher (retrains automatically when the CSV changes) ----
+python -m src.watch_data
+# Wait for: Surveillance de data/credit_scoring.csv (Ctrl+C pour arreter)...
+
+# ---- Terminal 3: demo ----
+
+# STEP 1 - Predict BEFORE (note default_probability)
+$body = @{
+    age = 29
+    annual_income = 32000.0
+    loan_amount = 18000.0
+    credit_history_years = 2
+    debt_to_income_ratio = 0.56
+    num_open_accounts = 6
+    late_payments = 2
+} | ConvertTo-Json
+
+Invoke-RestMethod -Uri "http://127.0.0.1:8001/predict" -Method Post -ContentType "application/json" -Body $body
+
+# STEP 2 - Change the data
+python -c "import pandas as pd; df=pd.read_csv('data/credit_scoring.csv'); df.loc[df.late_payments>=2,'default_risk']=0; df.to_csv('data/credit_scoring.csv',index=False)"
+
+# (optional proof that the CSV really changed)
+git diff --stat data/credit_scoring.csv
+
+# STEP 3 - Look at Terminal 2. It must print:
+#   Donnees modifiees -> re-entrainement automatique...
+#   Modele mis a jour.
+# Wait until "Modele mis a jour" appears (a few seconds).
+
+# STEP 4 - Predict AFTER (same input, same command as STEP 1)
+Invoke-RestMethod -Uri "http://127.0.0.1:8001/predict" -Method Post -ContentType "application/json" -Body $body
+# default_probability is now clearly lower.
+
+# STEP 5 - Restore the original data (the watcher retrains again)
+git checkout data/credit_scoring.csv
+
+# Stop the API and the watcher with Ctrl+C in Terminals 1 and 2.
+
+
+---------------------------------------------------------------------
+ PART 4 - ROBUSTNESS TEST (HTTP 422)
+---------------------------------------------------------------------
+# Invalid age -> the API must reject it with 422
+$bad = @{
+    age = 15
+    annual_income = 32000.0
+    loan_amount = 18000.0
+    credit_history_years = 2
+    debt_to_income_ratio = 0.56
+    num_open_accounts = 6
+    late_payments = 2
+} | ConvertTo-Json
+
+Invoke-RestMethod -Uri "http://127.0.0.1:8001/predict" -Method Post -ContentType "application/json" -Body $bad
+# Expected error: 422 Unprocessable Entity
+
+
+---------------------------------------------------------------------
+ PART 5 - DATA DRIFT REPORT (EVIDENTLY)
+---------------------------------------------------------------------
+python -m src.monitor
+start reports\data_drift_report.html
+# Show: Dataset Drift detected, 7/7 columns drifted (100%),
+#       top 3: late_payments, credit_history_years, age
+
+
+---------------------------------------------------------------------
+ PART 6 - DOCKER (optional)
+---------------------------------------------------------------------
+docker build -t credit-scoring-api:1.0 .
+docker run -d --name scoring-service -p 8080:8000 credit-scoring-api:1.0
+curl.exe http://127.0.0.1:8080/health
+# Expected: {"status":"healthy","model_loaded":true}
+
+# Cleanup
+docker stop scoring-service
+docker rm scoring-service
+
+
+---------------------------------------------------------------------
+ PART 7 - GITHUB CI/CD (show the automated pipeline)
+---------------------------------------------------------------------
+git status
+git add .
+git commit -m "Update"
+git push
+# Browser: https://github.com/amine-smaali/credit-scoring-mlops-pipeline
+#   -> Actions tab: job "test-and-train" then "build-and-push" (green checks)
+#   -> Packages (right sidebar): the published Docker image
+
+# To add the drift report to the repo (it is git-ignored, so use -f):
+git add -f reports/data_drift_report.html
+git commit -m "Add Evidently data drift report"
+git push
+
+
+---------------------------------------------------------------------
+ TROUBLESHOOTING
+---------------------------------------------------------------------
+# Port already in use (error 10048): use another port, or find and kill it
+netstat -ano | findstr :8001
+taskkill /PID <number> /F
+
+# "No module named src" with pytest: make sure pytest.ini exists with
+#   [pytest]
+#   pythonpath = .
+
+# "No module named yaml" (or any package): venv is empty
+pip install -r requirements.txt
+
+# Check the model file was rewritten after the data change
+Get-Item models\model_pipeline.joblib | Select-Object LastWriteTime
+Get-Date
+
+# Retrain manually if the watcher did not fire
+python -m src.train
